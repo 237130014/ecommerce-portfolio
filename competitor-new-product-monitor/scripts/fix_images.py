@@ -5,8 +5,17 @@
 用法: python fix_images.py [BASE]
 默认 BASE = jd-baseline（当前工作目录下）。
 
-防风控与健壮性（本次加固）
---------------------------
+图片命名（重要）
+----------------
+文件名按 **商品 ID** 生成：`jd_<商品id>.jpg` / `tm_<商品id>.jpg`（无 ID 时退化为 URL 哈希）。
+**不要改回「店号_位号」（如 01_001.jpg）** —— 商品在「新品」排序下会换位，同一个文件名会
+对应到不同商品：缓存判定「文件已存在就跳过」会直接失效（表现为看板图片与商品错位），
+跨轮复用也无从谈起。按 ID 命名后，同一商品永远同一个文件名，缓存判定天然正确。
+
+本次升级：旧命名（店号_位号）的图片会在首次运行时**直接改名**到新命名，不重新下载。
+
+防风控与健壮性
+--------------
 - 带 Referer 请求：部分图床有防盗链，裸请求会 403，按域名补对应 Referer
 - 指数退避重试：失败按 1s / 2s / 4s 退避，不硬撞
 - 低并发 + 随机间隔：并发压到 3，每次请求前加随机小延迟，避免批量特征
@@ -14,6 +23,7 @@
 import json
 import glob
 import csv
+import hashlib
 import os
 import re
 import sys
@@ -28,6 +38,35 @@ def norm_path(p):
     if p and re.match(r'^/[a-zA-Z]/', p):
         return p[1].upper() + ':' + p[2:]
     return p
+
+
+def norm_url(u):
+    """归一化商品 URL 为平台内的稳定 key（与 compare_new.py / gen_dashboard.py 保持一致）。
+
+    三个脚本各有一份同名同逻辑的副本，改一处必须三处同步。
+    """
+    if not u:
+        return u
+    u = u.split('#')[0]
+    m = re.search(r'[?&]id=(\d+)', u)
+    if m:
+        return 'id:%s' % m.group(1)
+    m = re.search(r'item\.jd\.com/(\d+)', u) or re.search(r'/(\d{6,})\.html', u)
+    if m:
+        return 'jd:%s' % m.group(1)
+    return u.split('?')[0].rstrip('/').lower()
+
+
+def img_name(url):
+    """商品图的稳定文件名。以商品 ID 为准，取不到 ID 时退化为 URL 哈希。"""
+    key = norm_url(url or '')
+    m = re.match(r'^id:(\d+)$', key)
+    if m:
+        return 'tm_%s.jpg' % m.group(1)
+    m = re.match(r'^jd:(\d+)$', key)
+    if m:
+        return 'jd_%s.jpg' % m.group(1)
+    return 'h_%s.jpg' % hashlib.md5((url or '').encode('utf-8')).hexdigest()[:16]
 
 
 BASE = norm_path(sys.argv[1]) if len(sys.argv) > 1 else 'jd-baseline'
@@ -98,11 +137,20 @@ print('链接替换完成，共 %d 条，开始下载图片（并发 %d，带 Re
 def download(item):
     no, idx, it = item
     url = it['image']
-    local = os.path.join(IMG_DIR, '%s_%03d.jpg' % (no, idx))
+    local = os.path.join(IMG_DIR, img_name(it.get('url', '')))
     if not url:
         return (no, idx, None, 'fail')
     if os.path.exists(local) and os.path.getsize(local) > 1000:
         return (no, idx, local, 'cached')
+    # 一次性迁移：把旧命名「店号_位号」的图直接改名过来，省掉一次全量重下。
+    # 仅在旧文件存在、且新命名文件不存在时触发，等价于「这一轮这个位置的商品没换」。
+    legacy = os.path.join(IMG_DIR, '%s_%03d.jpg' % (no, idx))
+    if os.path.isfile(legacy) and os.path.getsize(legacy) > 1000:
+        try:
+            os.replace(legacy, local)
+            return (no, idx, local, 'moved')
+        except OSError:
+            pass
     headers = {'User-Agent': UA}
     ref = referer_for(url)
     if ref:
@@ -123,7 +171,7 @@ def download(item):
     return (no, idx, None, 'fail')
 
 
-results = {'ok': 0, 'cached': 0, 'fail': 0}
+results = {'ok': 0, 'cached': 0, 'moved': 0, 'fail': 0}
 local_map = {}
 with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
     futs = {ex.submit(download, it): it for it in all_items}
@@ -135,11 +183,18 @@ with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
 
 print('下载结果: %s' % results)
 if results['fail']:
-    # 修复：all_items 元素是 (no, idx, it) 三元组，此处必须按三元组解包
-    failed = ['%s_%03d' % (no, idx)
-              for (no, idx, _it) in all_items if local_map.get((no, idx)) is None]
+    # all_items 元素是 (no, idx, it) 三元组，此处必须按三元组解包
+    failed = [norm_url(it.get('url', ''))
+              for (no, idx, it) in all_items if local_map.get((no, idx)) is None]
     print('警告：以下 %d 张图片下载失败（保留链接，报告中显示图缺失）—— %s'
           % (len(failed), failed[:10]))
+
+# 旧命名残留检查：正常情况下首次运行已全部改名，这里再兜一次底
+legacy_left = [f for f in os.listdir(IMG_DIR)
+               if re.match(r'^\d{2,}_\d{3}\.(jpg|jpeg|png)$', f, re.I)]
+if legacy_left:
+    print('提示：仍有 %d 个旧命名（店号_位号）图片未迁移，确认无用后可手动清理：%s'
+          % (len(legacy_left), legacy_left[:5]))
 
 
 # CSV（n0 链接 + 本地相对路径）

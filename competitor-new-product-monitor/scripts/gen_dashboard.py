@@ -15,8 +15,13 @@
 6. 品牌导航改为「全部预览 + 单品牌查看」：默认全部，点品牌只看该品牌，再点一次（或点返回）回到全部
 7. 修复滚动时卡片跳位 / 图片闪烁：图片写入真实宽高（提前占位），布局由 CSS column-count
    改为 JS 分列瀑布流（每列独立，图片加载不再触发跨列重排）
+8. 图片按**商品 ID** 命名（与 fix_images.py / compare_new.py 的 norm_url 保持一致，
+   不要再改回「店号_位号」）；变动下拉只保留「只看新品」一个维度
+   （口径 = first_seen 历史首见，比「较上轮新增」更准确：
+   后者会把「掉了一轮又回来」的老商品也算成新品）
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -29,6 +34,32 @@ def norm_path(p):
     if p and re.match(r'^/[a-zA-Z]/', p):
         return p[1].upper() + ':' + p[2:]
     return p
+
+
+def norm_url(u):
+    """归一化商品 URL 为平台内的稳定 key（与 compare_new.py / fix_images.py 保持一致）。"""
+    if not u:
+        return u
+    u = u.split('#')[0]
+    m = re.search(r'[?&]id=(\d+)', u)
+    if m:
+        return 'id:%s' % m.group(1)
+    m = re.search(r'item\.jd\.com/(\d+)', u) or re.search(r'/(\d{6,})\.html', u)
+    if m:
+        return 'jd:%s' % m.group(1)
+    return u.split('?')[0].rstrip('/').lower()
+
+
+def img_name(url):
+    """商品图的稳定文件名。与 fix_images.py 的 img_name 必须完全一致。"""
+    key = norm_url(url or '')
+    m = re.match(r'^id:(\d+)$', key)
+    if m:
+        return 'tm_%s.jpg' % m.group(1)
+    m = re.match(r'^jd:(\d+)$', key)
+    if m:
+        return 'jd_%s.jpg' % m.group(1)
+    return 'h_%s.jpg' % hashlib.md5((url or '').encode('utf-8')).hexdigest()[:16]
 
 
 def img_size(path):
@@ -94,7 +125,7 @@ for f in files:
             dup_note[store] = '同源店铺，已合并去重'
             continue
         seen.add(url)
-        img = os.path.join(BASE, 'images', '%s_%03d.jpg' % (no, idx))
+        img = os.path.join(BASE, 'images', img_name(url))
         size = img_size(img) or (800, 800)  # 读不到就按电商主图常见的 1:1 兜底
         items.append({
             'store': store,
@@ -210,6 +241,10 @@ select { padding: 8px 12px; border: 1px solid #ddd; border-radius: 8px; font-siz
     <div class="search-box"><span class="icon">🔍</span>
       <input id="kw" type="text" placeholder="搜索商品名称，如：四叶草 / 手链 / 和田玉">
     </div>
+    <select id="deltaFilter">
+      <option value="">变动：全部</option>
+      <option value="first" title="首次出现在监控记录中的商品（历史首见）">只看新品</option>
+    </select>
     <select id="sort">
       <option value="">价格：默认排序</option>
       <option value="asc">价格：从低到高</option>
@@ -235,9 +270,9 @@ select { padding: 8px 12px; border: 1px solid #ddd; border-radius: 8px; font-siz
 const ALL = JSON.parse(document.getElementById('data').textContent);
 const DELTA = JSON.parse(document.getElementById('delta').textContent);
 const UP = DELTA.up || {}, DOWN = DELTA.down || {};
-const ADDED = new Set(DELTA.added || []);
-const REMOVED = new Set(DELTA.removed || []);
-let activeStore = null, kw = '', sortMode = '', onlyChanged = false, currentList = [];
+// 新品 = 历史首见（跟累积已见库比对）。比「较上轮新增」更准：不含掉了一轮又回来的老商品
+const FIRST_SEEN = new Set(DELTA.first_seen || []);
+let activeStore = null, kw = '', sortMode = '', onlyChanged = false, deltaMode = '', currentList = [];
 // activeStore === null 表示「全部预览」；否则只展示该品牌
 
 function normUrl(u) {
@@ -252,7 +287,7 @@ function normUrl(u) {
 
 function deltaOf(it) {
   const k = normUrl(it.url);
-  if (ADDED.has(k)) return { cls: 'new', text: '新上架' };
+  if (FIRST_SEEN.has(k)) return { cls: 'new', text: '新品' };
   if (UP[k] != null) return { cls: 'up', text: '涨 ' + UP[k] + '%' };
   if (DOWN[k] != null) return { cls: 'down', text: '降 ' + Math.abs(DOWN[k]) + '%' };
   return null;
@@ -307,10 +342,19 @@ if (changedCount > 0) {
   chipBox.appendChild(cc);
 }
 
+// 工具栏「只看新品」= 历史首见（first_seen），与品牌导航 / 搜索 / 排序 / 只看变动叠加
+const fsCount = ALL.filter(i => FIRST_SEEN.has(normUrl(i.url))).length;
+const optFirst = document.querySelector('#deltaFilter option[value="first"]');
+if (optFirst) optFirst.textContent = '只看新品 ' + fsCount;
+document.getElementById('deltaFilter').addEventListener('change', e => {
+  deltaMode = e.target.value;
+  render();
+});
+
 const allPlatforms = [...new Set(ALL.map(i => i.store))].length;
 function pricedCount() { return ALL.filter(i => typeof i.price === 'number' && i.price).length; }
 document.getElementById('stats').textContent =
-  `共 ${ALL.length} 件新品 · 有价格 ${pricedCount()} 件 · ${allPlatforms} 家店铺 · __TODAY__ 抓取`;
+  `共 ${ALL.length} 件商品 · 有价格 ${pricedCount()} 件 · ${allPlatforms} 家店铺 · 新品 ${fsCount} 件 · __TODAY__ 抓取`;
 
 document.getElementById('kw').addEventListener('input', e => { kw = e.target.value.trim(); render(); });
 document.getElementById('sort').addEventListener('change', e => { sortMode = e.target.value; render(); });
@@ -319,6 +363,7 @@ function render() {
   let list = activeStore ? ALL.filter(i => i.store === activeStore) : ALL.slice();
   if (kw) list = list.filter(i => i.title.includes(kw));
   if (onlyChanged) list = list.filter(i => deltaOf(i));
+  if (deltaMode === 'first') list = list.filter(i => FIRST_SEEN.has(normUrl(i.url)));
   if (sortMode === 'asc') list = list.filter(i => typeof i.price === 'number').sort((a, b) => a.price - b.price);
   if (sortMode === 'desc') list = list.filter(i => typeof i.price === 'number').sort((a, b) => b.price - a.price);
   currentList = list;
@@ -327,7 +372,8 @@ function render() {
   const scope = activeStore ? `品牌：${shortName(activeStore)} · ` : '全部预览 · ';
   document.getElementById('count-bar').textContent =
     scope + `当前显示 ${list.length} 件 / 共 ${ALL.length} 件` + (kw ? `（关键词：${kw}）` : '')
-    + (onlyChanged ? '（只看变动）' : '');
+    + (onlyChanged ? '（只看变动）' : '')
+    + (deltaMode === 'first' ? '（只看新品）' : '');
 }
 
 function card(it, k) {

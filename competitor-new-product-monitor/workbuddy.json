@@ -1,0 +1,6 @@
+{
+  "display_name": "京东新品监控",
+  "display_name_en": "JD New Product Monitor",
+  "description_zh": "盯京东竞品店铺最近上了什么新品、哪些涨价降价、哪些下架，产出竞品新品汇总表与瀑布流看板（只管京东；天猫/淘宝请用「天猫新品监控」）。",
+  "description_en": "Track JD competitor stores for newly listed products, price changes, and delistings, and produce a summary table plus a waterfall dashboard (JD only; use the Tmall monitor for Tmall/Taobao)."
+}

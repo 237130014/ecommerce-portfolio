@@ -24,6 +24,18 @@ $Catalog = @(
         Deps    = @('pandas', 'jieba', 'pillow')
         RunHint = '跑一次得物商机推荐报告'
     }
+    @{
+        Name    = 'competitor-new-product-monitor'
+        Title   = '京东新品监控'
+        Deps    = @()
+        RunHint = '跑一次京东竞品新品监控'
+    }
+    @{
+        Name    = 'tmall-new-product-monitor'
+        Title   = '天猫新品监控'
+        Deps    = @()
+        RunHint = '跑一次天猫竞店上新监控'
+    }
 )
 
 # ---- 目标目录（可用环境变量 MT_SKILLS_DIR 覆盖，便于测试）----

@@ -1,11 +1,19 @@
 # -*- coding: utf-8 -*-
-"""变动对比：把上一轮数据与当前 jd_new_*.json 对比，标出新增 / 下架 / 涨价 / 降价。
+"""变动对比：与上一轮比（新增 / 下架 / 涨价 / 降价），并与累积「已见库」比（历史首见 = 真新品）。
 
 用法
 ----
-    python compare_new.py [BASE] [--min-pct 1.0] [--against YYYY-MM-DD]
+    python compare_new.py [BASE] [--min-pct 1.0] [--against YYYY-MM-DD] [--no-seen-update]
 
 默认 BASE = jd-baseline。无上一轮数据时提示跳过（首次抓取仅建档）。
+
+两个口径，别混用
+----------------
+- **单轮口径**（added / removed / up / down）：只跟 `prev/` 比。适合盯价格与短期动销。
+  注意它的「新增」里会混进「上上轮在、上轮掉、这轮又回来」的老商品 —— 那不是新品。
+- **历史口径**（first_seen）：跟累积已见库 `seen/index.json` 比，只认从来没出现过的商品。
+  这才是「新品监控」要的信号。首次启用时会用 `prev/` 与 `history/*/` 里的已有轮次播种，
+  避免把全部商品一次性误判成「真新品」。
 
 本次改进
 --------
@@ -14,6 +22,8 @@
 2. 涨跌阈值：幅度小于 --min-pct 的变动忽略（默认 1%），过滤掉一分钱级别的噪音
 3. 变动数据落盘：额外输出 `变动数据.json`，供看板给卡片打变动角标
 4. 历史归档：结果归档到 BASE/history/{日期}/，保留多轮轨迹，便于回溯
+5. **累积已见库**：`seen/index.json` 记录每个商品首次/最近出现时间与出现轮次，
+   产出 `first_seen`（真新品）维度；看板据此区分「真新品」与「新上架（较上轮）」
 """
 import argparse
 import glob
@@ -69,6 +79,99 @@ def load(files):
     return out
 
 
+def seen_path(base):
+    return os.path.join(base, 'seen', 'index.json')
+
+
+def load_seen(path):
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def absorb(seeded, files, stamp):
+    """把**一轮**数据合并进已见库：同 key 累加出现轮次，收敛首次/最近出现时间。
+
+    files 必须是同一轮的全部文件；跨文件同 key 只算一次，否则 n（出现轮次）会虚高。
+    """
+    done = set()
+    for f in files:
+        try:
+            with open(f, encoding='utf-8') as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        store = data.get('store', '')
+        for it in data.get('items', []):
+            k = norm_url(it.get('url', ''))
+            if not k or k in done:
+                continue
+            done.add(k)
+            e = seeded.get(k)
+            if e is None:
+                seeded[k] = {'first': stamp, 'last': stamp, 'n': 1,
+                             'title': it.get('title', ''), 'price': it.get('price'),
+                             'store': store}
+            else:
+                e['n'] = int(e.get('n', 0)) + 1
+                if stamp and (not e.get('last') or stamp > e['last']):
+                    e['last'] = stamp
+                if stamp and (not e.get('first') or stamp < e['first']):
+                    e['first'] = stamp
+                e['title'] = it.get('title', e.get('title', ''))
+                e['price'] = it.get('price', e.get('price'))
+                e['store'] = store
+    return seeded
+
+
+def seed_seen(base, prev_dir, stamp_fallback=TODAY):
+    """首次启用已见库时，用已有历史轮次播种。
+
+    不这么做的话，第一次跑会把当轮全部商品都算成「历史首见」，数字虚高且没意义。
+    """
+    seeded = {}
+    hist_root = os.path.join(base, 'history')
+    dirs = []
+    if os.path.isdir(hist_root):
+        dirs += sorted(d for d in glob.glob(os.path.join(hist_root, '*')) if os.path.isdir(d))
+    known = {os.path.abspath(d) for d in dirs}
+    if os.path.isdir(prev_dir) and os.path.abspath(prev_dir) not in known:
+        dirs.append(prev_dir)
+
+    for d in dirs:
+        files_ = sorted(glob.glob(os.path.join(d, 'jd_new_*.json')))
+        if not files_:
+            continue
+        name = os.path.basename(d.rstrip(os.sep))
+        # 跳过「本轮自己的归档」：history/{今天}/ 是上一环节刚存的本轮数据，
+        # 拿它播种会把本轮商品全部算成已见，真新品恒为 0。
+        if name == TODAY:
+            continue
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', name):
+            stamp = name
+        else:
+            # 目录名不带日期（如 prev/）：用文件修改时间兜底。
+            # 归档用的是 copy2 / mv，会保留原 mtime，所以这里拿到的通常是那一轮的真实日期。
+            try:
+                stamp = datetime.fromtimestamp(
+                    max(os.path.getmtime(f) for f in files_)).strftime('%Y-%m-%d')
+            except Exception:
+                stamp = stamp_fallback
+        absorb(seeded, files_, stamp)
+    return seeded
+
+
+def save_seen(path, seen):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        json.dump(seen, fh, ensure_ascii=False, indent=1, sort_keys=True)
+
+
 def money_cell(price):
     if isinstance(price, (int, float)) and price:
         return '¥%g' % price
@@ -80,6 +183,8 @@ def main():
     ap.add_argument('base', nargs='?', default='jd-baseline', help='数据目录（默认 jd-baseline）')
     ap.add_argument('--min-pct', type=float, default=1.0, help='涨跌幅度阈值（%%），低于该值忽略，默认 1.0')
     ap.add_argument('--against', default='', help='对比指定历史目录（BASE/history/{日期}），默认用 BASE/prev/')
+    ap.add_argument('--no-seen-update', action='store_true',
+                    help='只读不写：不更新 seen/index.json（用于试跑核对）')
     args = ap.parse_args()
 
     base = norm_path(args.base)
@@ -102,12 +207,31 @@ def main():
             shutil.copy2(f, os.path.join(prev_dir, os.path.basename(f)))
             copied += 1
         print('首轮抓取：已把 %d 个数据文件建档到 %s，作为下一轮对比基线。' % (copied, prev_dir))
+        # 同步用本轮数据播种已见库，下一轮才能正确识别「真新品」
+        sp0 = seen_path(base)
+        if not load_seen(sp0):
+            save_seen(sp0, seed_seen(base, prev_dir))
+            print('已见库已建档：%s' % os.path.abspath(sp0))
         return 0
     if not new_files:
         print('未找到本轮数据（%s/jd_new_*.json），无法对比。' % base)
         return 1
 
     prev, new = load(prev_files), load(new_files)
+
+    # ---- 累积已见库：只有「从来没出现过」的商品才算真新品 ----
+    sp = seen_path(base)
+    seen = load_seen(sp)
+    seeded = False
+    if not seen:
+        seen = seed_seen(base, prev_dir)
+        seeded = bool(seen)
+    # 必须先算 first_seen，再回写已见库，否则本轮新品会被自己吃掉
+    first_seen = [v for k, v in new.items() if k not in seen]
+    first_seen.sort(key=lambda x: (x['store'], x.get('title', '')))
+    if not args.no_seen_update:
+        absorb(seen, new_files, TODAY)
+        save_seen(sp, seen)
 
     added = [v for k, v in new.items() if k not in prev]
     removed = [v for k, v in prev.items() if k not in new]
@@ -138,9 +262,15 @@ def main():
     lines = ['# 竞品新品变动对比（%s）' % TODAY, '']
     lines.append('- 对比基准：`%s`' % os.path.relpath(prev_dir, base).replace(os.sep, '/'))
     lines.append('- 本轮商品：**%d** 件 | 上轮商品：**%d** 件' % (len(new), len(prev)))
-    lines.append('- 新增上架：**%d** 件' % len(added))
+    lines.append('- **真新品（历史首见）：%d 件**' % len(first_seen))
+    lines.append('- 新增上架（较上轮）：**%d** 件' % len(added))
     lines.append('- 下架/消失：**%d** 件' % len(removed))
     lines.append('- 涨价：**%d** 件 | 降价：**%d** 件（阈值 %g%%，低于该幅度不列）' % (len(up), len(down), args.min_pct))
+    lines.append('- 已见库：累计 **%d** 个商品**（%s）'
+                 % (len(seen), '首次播种自已有历史轮次' if seeded else '沿用上轮记录'))
+    lines.append('')
+    lines.append('> 口径说明：**真新品** = 从没在任何一轮出现过；**新增上架（较上轮）** = 只是不在上一轮里，')
+    lines.append('> 其中包含「掉了一轮又回来」的老商品。盯新品看前者，盯短期波动看后者。')
     lines.append('')
 
     def table(rows, kind):
@@ -167,7 +297,9 @@ def main():
         return items
 
     lines += table([{'title': a.get('title', ''), 'store': a['store'], 'url': a.get('url', ''),
-                     'new': a.get('price')} for a in added], '新增上架')
+                     'new': a.get('price')} for a in first_seen], '真新品（历史首见）')
+    lines += table([{'title': a.get('title', ''), 'store': a['store'], 'url': a.get('url', ''),
+                     'new': a.get('price')} for a in added], '新增上架（较上轮）')
     lines += table([{'title': r.get('title', ''), 'store': r['store'], 'url': r.get('url', ''),
                      'old': r.get('price')} for r in removed], '下架/消失')
     lines += table(up, '涨价')
@@ -181,6 +313,7 @@ def main():
     delta = {
         'date': TODAY,
         'base': os.path.relpath(prev_dir, base).replace(os.sep, '/'),
+        'first_seen': [v['_key'] for v in first_seen],
         'added': [v['_key'] for v in added],
         'removed': [v['_key'] for v in removed],
         'up': {c['_key']: round(c['pct'], 2) for c in up},
@@ -200,8 +333,10 @@ def main():
     except Exception as exc:
         print('提示：历史归档失败（不影响主流程）：%s' % exc)
 
-    print('对比完成：新增 %d / 下架 %d / 涨价 %d / 降价 %d'
-          % (len(added), len(removed), len(up), len(down)))
+    print('对比完成：真新品 %d / 新增(较上轮) %d / 下架 %d / 涨价 %d / 降价 %d'
+          % (len(first_seen), len(added), len(removed), len(up), len(down)))
+    print('已见库: %s（%d 个商品%s）'
+          % (os.path.abspath(sp), len(seen), '，本次播种' if seeded else ''))
     print('输出:', os.path.abspath(out_md))
     print('变动数据:', os.path.abspath(out_json))
     return 0

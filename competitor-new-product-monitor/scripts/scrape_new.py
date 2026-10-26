@@ -559,7 +559,8 @@ def main():
     parser.add_argument('--delay', default='4-9', help='每店随机延迟秒数区间，如 4-9')
     parser.add_argument('--limit', type=int, default=120, help='单店最多保留条数')
     parser.add_argument('--dump-html', default='', help='把每店页面 HTML 额外存到该目录')
-    parser.add_argument('--stores-file', default='', help='店铺清单路径（默认 skill/references/stores.json）')
+    parser.add_argument('--stores-file', default='',
+                        help='店铺清单路径。默认查找顺序：BASE/stores.json → 当前工作目录 stores.json → skill/references/stores.json')
     args = parser.parse_args()
 
     BSK = find_bsk()
@@ -567,9 +568,26 @@ def main():
     os.makedirs(base, exist_ok=True)
 
     skill_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    stores_file = norm_path(args.stores_file) if args.stores_file else os.path.join(skill_dir, 'references', 'stores.json')
+    if args.stores_file:
+        stores_file = norm_path(args.stores_file)
+    else:
+        # 店铺清单属于个人配置，默认放在技能目录之外（随数据走）。
+        # 依次找：BASE/stores.json → 当前工作目录/stores.json → 技能自带 references/stores.json
+        candidates = [
+            os.path.join(base, 'stores.json'),
+            os.path.join(os.getcwd(), 'stores.json'),
+            os.path.join(skill_dir, 'references', 'stores.json'),
+        ]
+        stores_file = next((p for p in candidates if os.path.isfile(p)), candidates[0])
     if not os.path.isfile(stores_file):
-        sys.exit('错误：未找到店铺清单 %s\n请参考 references/stores.example.json 建立 stores.json。' % stores_file)
+        sys.exit(
+            '错误：未找到店铺清单。已查找以下位置：\n'
+            '  - %s\n  - %s\n  - %s\n'
+            '请复制 references/stores.example.json 为 stores.json，填入你自己的店铺「商品列表页」URL，\n'
+            '放到数据目录（BASE）下，或用 --stores-file <路径> 显式指定。'
+            % (os.path.join(base, 'stores.json'),
+               os.path.join(os.getcwd(), 'stores.json'),
+               os.path.join(skill_dir, 'references', 'stores.json')))
 
     only_nos = {x.strip() for x in args.stores.split(',') if x.strip()}
     stores = load_stores(stores_file, only_nos, args.platform)
