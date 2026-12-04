@@ -70,8 +70,8 @@ class PageDialog(Exception):
 class BrowserPage:
     def __init__(self):
         ver=http_json("/json/version")
-        if not ver.get("Browser","").startswith("Chrome/"):
-            raise RuntimeError("Expected the dedicated Chrome session")
+        if not ver.get("Browser","").startswith(("Chrome/","Edg/","Microsoft Edge/")):
+            raise RuntimeError("Expected a dedicated Chrome or Edge session")
         tabs=[]
         for obj in http_json("/json/list"):
             u=urlsplit(obj.get("url",""))
@@ -83,7 +83,7 @@ class BrowserPage:
         endpoint=tabs[0]["webSocketDebuggerUrl"]
         u=urlsplit(endpoint)
         if u.scheme!="ws" or u.netloc!=f"127.0.0.1:{PORT}":
-            raise RuntimeError("Unexpected Chrome endpoint")
+            raise RuntimeError("Unexpected browser endpoint")
         self.socket=create_connection(endpoint,timeout=10,suppress_origin=True)
         self.seq=0
         self.call("Page.enable")
